@@ -5,6 +5,8 @@ import { I2CBus, DS1302, DS18B20 } from './devices.js';
 const PORTS = [0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xc8];
 const MODE = [[0x93, 0x94], [0x91, 0x92], [0x95, 0x96], [0xb1, 0xb2], [0xb3, 0xb4], [0xc9, 0xca]];
 const COLS = [[4, 4], [4, 2], [3, 5], [3, 4]];
+const PORT_INDEX = new Int8Array(256).fill(-1); PORTS.forEach((a, p) => { PORT_INDEX[a] = p; });
+const PCA_DIV = [12, 2, 0, 0, 1, 4, 6, 8], UNSIMULATED = new Set([0xbc, 0xc2, 0xcd, 0xde, 0xd5, 0x9a]);
 export class Machine {
   constructor(options = {}) {
     this.hz = options.hz || 12000000;
@@ -65,10 +67,10 @@ export class Machine {
     const last = this.inputQueue.at(-1)?.at ?? 0, at = Math.max(this.simAt(wall) + lead, this.now, last);
     this.queueInput('keys', value, at); return at;
   }
+  // Mode 10 (open drain) pins read 1 here; every other mode reads the port latch.
   pinDrive(port, bit) {
-    const s = this.cpu.sfr, [m1, m0] = MODE[port];
-    const mode = (((s[m1] >> bit) & 1) << 1) | ((s[m0] >> bit) & 1);
-    return mode === 2 ? 1 : (s[PORTS[port]] >> bit) & 1;
+    const s = this.cpu.sfr, m = MODE[port];
+    return ((s[PORTS[port]] | (s[m[0]] & ~s[m[1]])) >> bit) & 1;
   }
   keyboard() {
     const nodes = Array.from({ length: 8 }, (_, i) => i < 4 ? this.pinDrive(3, i) : this.pinDrive(...COLS[i - 4]));
@@ -81,7 +83,8 @@ export class Machine {
   // P3.4/T0 pin: the MCU pulling low wins over the 555 output.
   t0Pin(now) { return this.pinDrive(3, 4) && !(this.inputs.frequencyEnabled && this.inputs.frequency > 0 && Math.floor(now * this.inputs.frequency * 2 / 1e6) % 2); }
   readPort(p) {
-    let value = 0; for (let b = 0; b < 8; b++) value |= this.pinDrive(p, b) << b;
+    const s = this.cpu.sfr, m = MODE[p];
+    let value = (s[PORTS[p]] | (s[m[0]] & ~s[m[1]])) & 255; // all eight pinDrive() bits at once
     const now = this.now;
     if (p === 1) { if (!this.temp.read(now)) value &= ~16; if (now >= this.echoAt && now < this.echoUntil) value &= ~2; }
     if (p === 2) { if (!this.i2c.drive) value &= ~2; if (this.rtc.ce && !this.rtc.drive) value &= ~8; }
@@ -96,7 +99,7 @@ export class Machine {
     return value;
   }
   readSfr(a, latch = false) {
-    const p = PORTS.indexOf(a);
+    const p = PORT_INDEX[a];
     if (p >= 0 && !latch) return this.readPort(p);
     if (a === 0x99 && !latch) return this.rx;
     return this.cpu.sfr[a];
@@ -141,7 +144,7 @@ export class Machine {
       }
     }
     if (a === 0x8e && ((v ^ old) & 2) && (v & 2)) this.warn('已选择外部 MOVX 总线；没有接入外部 RAM，外部读取返回 FFH。');
-    if ([0xbc, 0xc2, 0xcd, 0xde, 0xd5, 0x9a].includes(a) && v) this.warn(`写入尚未模拟的功能寄存器 ${a.toString(16).toUpperCase()}H。`);
+    if (v && UNSIMULATED.has(a)) this.warn(`写入尚未模拟的功能寄存器 ${a.toString(16).toUpperCase()}H。`);
     if (a === 0x87 && (v & 2)) this.warn('程序进入掉电模式；本版不模拟低功耗唤醒。');
   }
   readX(addr, ri = false) {
@@ -188,8 +191,9 @@ export class Machine {
     if (this.rxQueue.length + bytes.length > 4096) throw new Error('串口待发送数据超过 4096 字节，请等待后重试');
     this.rxQueue.push(...bytes); if (!Number.isFinite(this.rxDue)) this.rxDue = this.now + 10e6 / (this.baud() || 9600);
   }
+  // Called after every instruction, so the simulated time is only computed where it is needed.
   advance(clocks) {
-    const s = this.cpu.sfr, now = this.now, before = now - clocks * 1e6 / this.hz;
+    const s = this.cpu.sfr;
     let t0Overflows = 0;
     for (let i = 0; i < 2; i++) {
       const run = 16 << (i * 2); if (!(s[0x88] & run)) continue;
@@ -197,7 +201,10 @@ export class Machine {
       if ((mode & 8) && !(this.readPort(3) & (1 << (2 + i)))) continue;
       let inc;
       if (mode & 4) {
-        inc = i === 0 && this.inputs.frequencyEnabled && this.pinDrive(3, 4) ? Math.floor(now * this.inputs.frequency / 1e6 + 0.5) - Math.floor(before * this.inputs.frequency / 1e6 + 0.5) : 0;
+        if (i === 0 && this.inputs.frequencyEnabled && this.pinDrive(3, 4)) {
+          const now = this.now, before = now - clocks * 1e6 / this.hz;
+          inc = Math.floor(now * this.inputs.frequency / 1e6 + 0.5) - Math.floor(before * this.inputs.frequency / 1e6 + 0.5);
+        } else inc = 0;
         if (i === 0) { inc += this.t0Edges; this.t0Edges = 0; }
       } else {
         const div = (s[0x8e] & (128 >> i)) ? 1 : 12;
@@ -232,7 +239,7 @@ export class Machine {
       }
     }
     if (s[0xd8] & 64) {
-      const source = (s[0xd9] >> 1) & 7, div = [12, 2, 0, 0, 1, 4, 6, 8][source];
+      const source = (s[0xd9] >> 1) & 7, div = PCA_DIV[source];
       let inc = 0;
       if (div) { this.pcaFrac += clocks; inc = Math.floor(this.pcaFrac / div); this.pcaFrac %= div; }
       else if (source === 2) inc = t0Overflows;
@@ -240,17 +247,17 @@ export class Machine {
       if (v > 65535) s[0xd8] |= 128;
       s[0xe9] = v; s[0xf9] = v >> 8;
     }
-    if (this.txByte !== null && now >= this.txDue) {
+    if (this.txByte !== null && this.now >= this.txDue) {
       this.tx.push(this.txByte); this.txByte = null; this.txDue = Infinity; s[0x98] |= 2; this.txCount++;
       if (this.tx.length > 16384) this.tx.splice(0, 8192);
     }
-    if (this.rxQueue.length && now >= this.rxDue) {
+    if (this.rxQueue.length && this.now >= this.rxDue) {
       const byte = this.rxQueue.shift();
       if (s[0x98] & 16) {
         if (s[0x98] & 1) this.warn('串口接收溢出：固件未及时读取上一字节。');
         else { this.rx = byte; s[0x98] |= 1; this.rxCount++; }
       }
-      this.rxDue = this.rxQueue.length ? now + 10e6 / (this.baud() || 9600) : Infinity;
+      this.rxDue = this.rxQueue.length ? this.now + 10e6 / (this.baud() || 9600) : Infinity;
     }
     // External interrupt pins are resolved after the instruction's port writes.
     if ((s[0xa8] & 5) || this.inputs.keys.length) {
@@ -267,7 +274,7 @@ export class Machine {
     const target = this.cpu.cycles + us * this.hz / 1e6; let done = 0;
     while (this.cpu.cycles < target && done++ < maxInstructions) {
       if (this.inputQueue.length && this.inputQueue[0].at <= this.now) this.flushInputs(this.now);
-      if (this.breakpoints.has(this.cpu.pc)) return 'breakpoint';
+      if (this.breakpoints.size && this.breakpoints.has(this.cpu.pc)) return 'breakpoint';
       if (this.cpu.pc >= 0xf000) throw new Error(`PC 超出 60 KB 程序空间：${this.cpu.pc.toString(16)}`);
       this.cpu.step();
     }

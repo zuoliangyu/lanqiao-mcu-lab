@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // MCS-51 interpreter. STC15 timing is in oscillator clocks, not 12T machine cycles.
+const VECTORS = [3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91, 99];
 export class CPU {
   constructor(bus) { this.bus = bus; this.code = new Uint8Array(65536); this.reset(); }
   reset() {
@@ -18,7 +19,7 @@ export class CPU {
   write(a, v) {
     v &= 255;
     if (a < 128) this.ram[a] = v;
-    else { const old = this.sfr[a]; this.sfr[a] = v; this.bus.writeSfr(a, v, old); if ([0xa8, 0xaf, 0xb8, 0xb7, 0xb5, 0xb6].includes(a)) this.irqDelay = 1; }
+    else { const old = this.sfr[a]; this.sfr[a] = v; this.bus.writeSfr(a, v, old); if (a === 0xa8 || a === 0xaf || a === 0xb8 || a === 0xb7 || a === 0xb5 || a === 0xb6) this.irqDelay = 1; }
   }
   bit(b, latch = false) { return (this.read(b < 128 ? 0x20 + (b >> 3) : b & 248, latch) >> (b & 7)) & 1; }
   wbit(b, v) { const a = b < 128 ? 0x20 + (b >> 3) : b & 248; this.write(a, (this.read(a, true) & ~(1 << (b & 7))) | ((v ? 1 : 0) << (b & 7))); }
@@ -39,15 +40,18 @@ export class CPU {
   operand(op) { const low = op & 15; return low === 4 ? this.fetch() : low === 5 ? this.read(this.fetch()) : low < 8 ? this.ram[this.rn(low & 1)] : this.rn(low & 7); }
   interrupt() {
     if (this.irqDelay) { this.irqDelay--; return false; }
-    const ie = this.sfr[0xa8]; if (!(ie & 128)) return false;
-    const tc = this.sfr[0x88], pca = this.sfr[0xd8], cm = this.sfr[0xd9];
-    const pending = [tc & 2, tc & 32, tc & 8, tc & 128, this.sfr[0x98] & 3, 0, 0, ((pca & 128) && (cm & 1)), 0, 0, 0, 0, this.bus.timer2Pending];
-    const vectors = [3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91, 99];
+    const s = this.sfr, ie = s[0xa8]; if (!(ie & 128)) return false;
+    // Runs before every instruction: pending sources as a bitmask (bit = vector index), no allocation.
+    const tc = s[0x88];
+    const pending = (tc & 2 ? 1 : 0) | (tc & 32 ? 2 : 0) | (tc & 8 ? 4 : 0) | (tc & 128 ? 8 : 0) | (s[0x98] & 3 ? 16 : 0)
+      | ((s[0xd8] & 128) && (s[0xd9] & 1) ? 128 : 0) | (this.bus.timer2Pending ? 4096 : 0);
+    if (!pending) return false;
     let chosen = -1, best = this.isr.length ? this.isr[this.isr.length - 1] : -1;
-    for (let i = 0; i < pending.length; i++) {
-      const enabled = i === 12 ? this.sfr[0xaf] & 4 : i === 7 ? true : ie & (1 << i);
-      if (!pending[i] || !enabled) continue;
-      const priority = i === 12 ? 0 : ((this.sfr[0xb8] >> i) & 1) + (((this.sfr[0xb7] >> i) & 1) << 1);
+    for (let i = 0; i < 13; i++) {
+      if (!(pending & (1 << i))) continue;
+      const enabled = i === 12 ? s[0xaf] & 4 : i === 7 ? true : ie & (1 << i);
+      if (!enabled) continue;
+      const priority = i === 12 ? 0 : ((s[0xb8] >> i) & 1) + (((s[0xb7] >> i) & 1) << 1);
       if (priority > best) { chosen = i; best = priority; }
     }
     if (chosen < 0) return false;
@@ -56,7 +60,7 @@ export class CPU {
     if (chosen === 0) this.sfr[0x88] &= ~2;
     if (chosen === 2) this.sfr[0x88] &= ~8;
     if (chosen === 12) this.bus.timer2Pending = false;
-    this.sfr[0x87] &= ~1; this.isr.push(best); this.call(vectors[chosen]); this.bus.irqCounts[chosen]++;
+    this.sfr[0x87] &= ~1; this.isr.push(best); this.call(VECTORS[chosen]); this.bus.irqCounts[chosen]++;
     this.advance(4); return true;
   }
   advance(n) { this.cycles += n; this.bus.advance(n); }

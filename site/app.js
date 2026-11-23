@@ -84,32 +84,62 @@ $('sound').onchange = async () => {
   } catch { $('sound').checked = false; alertMessage('当前浏览器无法启用声音，仍可查看蜂鸣器状态。'); }
   soundUpdate(lastState?.buzzer);
 };
+// The worker publishes about 30 states per second. Only touch the DOM when a shown value changes:
+// every write invalidates layout and paint for the whole page, which is what makes weaker laptops lag.
+const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+const text = (id, value) => setText($(id), value);
+const setDisabled = (id, value) => { const el = $(id); if (el.disabled !== value) el.disabled = value; };
+// Numbers with a <small> unit in the markup (sim time, PC, DAC): only the leading text node changes.
+const unitText = (id, value) => { const node = $(id).firstChild; if (node.nodeValue !== value) node.nodeValue = value; };
+const segmentLevels = new Int8Array(64).fill(-1), ledLevels = new Int16Array(8).fill(-1), registerCells = new Map();
+let diagnosticsShown = null, frameRequest = 0, pendingRate = 0, serialPending = false;
+ledDots.forEach((dot, i) => dot.parentElement.addEventListener('pointerenter', () => {
+  dot.parentElement.title = `L${i + 1} 占空比 ${((lastState?.leds[i] || 0) * 100).toFixed(1)}%`;
+}));
 function render(state, rate) {
-  lastState = state;
-  $('status').textContent = running ? '运行中' : loaded ? '已暂停' : '等待程序'; $('status').classList.toggle('running', running);
-  $('run').disabled = !loaded || running; $('pause').disabled = !running; $('reset').disabled = !loaded; $('power').disabled = !loaded; $('step').disabled = !loaded || running; $('send').disabled = !loaded;
-  $('sim-time').replaceChildren(document.createTextNode(state.time.toFixed(3) + ' ')); const unit = document.createElement('small'); unit.textContent = 's'; $('sim-time').append(unit);
-  $('pc').textContent = state.pc.toString(16).padStart(4, '0').toUpperCase() + 'H'; $('rate').textContent = loaded ? rate.toFixed(2) + '×' : '—';
-  state.segments.forEach((v, i) => { const on = v > .015; segments[i].style.fill = on ? '#a0efd0' : '#294a4c'; segments[i].style.opacity = on ? .2 + .8 * Math.sqrt(v) : 1; });
-  state.leds.forEach((v, i) => { ledDots[i].style.background = v > .01 ? `color-mix(in srgb, #21ac82 ${Math.round(25 + 75 * Math.sqrt(v))}%, #e5ece6)` : '#e5ece6'; ledDots[i].style.boxShadow = v > .1 ? `0 0 9px #43bc7833` : 'none'; ledDots[i].parentElement.title = `L${i + 1} 占空比 ${(v * 100).toFixed(1)}%`; });
-  $('buzzer').textContent = state.buzzer ? '开启' : '关闭'; $('relay').textContent = state.relay ? '吸合' : '释放'; $('buzzer-led').classList.toggle('on', state.buzzer); $('relay-led').classList.toggle('on', state.relay); soundUpdate(state.buzzer);
-  $('dac').textContent = state.dac.toFixed(3) + ' V'; $('rtc').textContent = state.rtc; $('rtc-state').textContent = state.rtcHalted ? '时钟停止位 CH = 1' : '随仿真时间运行';
-  $('temperature-read').textContent = `芯片读数 ${state.temperature.toFixed(2)} °C · ${state.converting ? '转换中' : '等待转换'} · 已完成 ${state.devices.conversions} 次`;
-  $('baud').textContent = state.baud ? `${Math.round(state.baud).toLocaleString()} bps` : 'UART1 未配置';
-  $('serial-count').textContent = `TX ${state.txCount} · RX ${state.rxCount}`;
-  if (state.tx.length) { serialBytes.push(...state.tx); if (serialBytes.length > 16000) serialBytes.splice(0, serialBytes.length - 16000); serialRender(); }
-  state.eeprom.forEach((v, i) => { cells[i].textContent = v.toString(16).padStart(2, '0').toUpperCase(); cells[i].classList.toggle('written', v !== 255); }); saveMemory(state);
-  $('pings').textContent = state.devices.pings ? `已识别 ${state.devices.pings.toLocaleString()} 次发射` : '等待发射';
-  $('diagnostic-count').textContent = state.diagnostics.length;
-  $('diagnostic-summary').textContent = loaded ? `I²C ${state.devices.i2c.toLocaleString()} 次 · 中断 ${state.irq.reduce((a, b) => a + b, 0).toLocaleString()} 次` : '就绪';
-  $('diagnostics').replaceChildren();
-  for (const message of state.diagnostics.length ? state.diagnostics : ['尚未触发运行诊断。']) { const p = document.createElement('p'); p.textContent = message; $('diagnostics').append(p); }
-  $('registers').replaceChildren();
-  for (const [name, value] of Object.entries(state.registers)) { const span = document.createElement('span'), b = document.createElement('b'); span.textContent = name; b.textContent = value.toString(16).padStart(name === 'DPTR' ? 4 : 2, '0').toUpperCase(); span.append(b); $('registers').append(span); }
-  $('timer-info').textContent = `T0 ${state.timers[0]} · T1 ${state.timers[1]} · T2 ${state.timers[2]} · PCA ${state.pca}`;
+  text('status', running ? '运行中' : loaded ? '已暂停' : '等待程序'); $('status').classList.toggle('running', running);
+  setDisabled('run', !loaded || running); setDisabled('pause', !running); setDisabled('reset', !loaded); setDisabled('power', !loaded); setDisabled('step', !loaded || running); setDisabled('send', !loaded);
+  unitText('sim-time', state.time.toFixed(3) + ' ');
+  unitText('pc', state.pc.toString(16).padStart(4, '0').toUpperCase()); text('rate', loaded ? rate.toFixed(2) + '×' : '—');
+  // Brightness in 1/20 steps: scan jitter between frames no longer forces a repaint of the display.
+  state.segments.forEach((v, i) => {
+    const level = v > .015 ? Math.max(1, Math.round(Math.sqrt(v) * 20)) : 0; if (segmentLevels[i] === level) return; segmentLevels[i] = level;
+    segments[i].style.fill = level ? '#a0efd0' : '#294a4c'; segments[i].style.opacity = level ? .2 + .8 * level / 20 : 1;
+  });
+  state.leds.forEach((v, i) => {
+    const level = v > .01 ? Math.round(25 + 75 * Math.sqrt(v)) * 2 + (v > .1 ? 1 : 0) : 0; if (ledLevels[i] === level) return; ledLevels[i] = level;
+    ledDots[i].style.background = level ? `color-mix(in srgb, #21ac82 ${level >> 1}%, #e5ece6)` : '#e5ece6'; ledDots[i].style.boxShadow = level & 1 ? `0 0 9px #43bc7833` : 'none';
+  });
+  text('buzzer', state.buzzer ? '开启' : '关闭'); text('relay', state.relay ? '吸合' : '释放'); $('buzzer-led').classList.toggle('on', state.buzzer); $('relay-led').classList.toggle('on', state.relay);
+  unitText('dac', state.dac.toFixed(3) + ' '); text('rtc', state.rtc); text('rtc-state', state.rtcHalted ? '时钟停止位 CH = 1' : '随仿真时间运行');
+  text('temperature-read', `芯片读数 ${state.temperature.toFixed(2)} °C · ${state.converting ? '转换中' : '等待转换'} · 已完成 ${state.devices.conversions} 次`);
+  text('baud', state.baud ? `${Math.round(state.baud).toLocaleString()} bps` : 'UART1 未配置');
+  text('serial-count', `TX ${state.txCount} · RX ${state.rxCount}`);
+  state.eeprom.forEach((v, i) => { setText(cells[i], v.toString(16).padStart(2, '0').toUpperCase()); cells[i].classList.toggle('written', v !== 255); });
+  text('pings', state.devices.pings ? `已识别 ${state.devices.pings.toLocaleString()} 次发射` : '等待发射');
+  text('diagnostic-count', String(state.diagnostics.length));
+  text('diagnostic-summary', loaded ? `I²C ${state.devices.i2c.toLocaleString()} 次 · 中断 ${state.irq.reduce((a, b) => a + b, 0).toLocaleString()} 次` : '就绪');
+  const diagnostics = state.diagnostics.length ? state.diagnostics : ['尚未触发运行诊断。'];
+  if (diagnostics.join('\n') !== diagnosticsShown) {
+    diagnosticsShown = diagnostics.join('\n'); $('diagnostics').replaceChildren();
+    for (const message of diagnostics) { const p = document.createElement('p'); p.textContent = message; $('diagnostics').append(p); }
+  }
+  for (const [name, value] of Object.entries(state.registers)) {
+    let b = registerCells.get(name);
+    if (!b) { const span = document.createElement('span'); b = document.createElement('b'); span.textContent = name; span.append(b); $('registers').append(span); registerCells.set(name, b); }
+    setText(b, value.toString(16).padStart(name === 'DPTR' ? 4 : 2, '0').toUpperCase());
+  }
+  text('timer-info', `T0 ${state.timers[0]} · T1 ${state.timers[1]} · T2 ${state.timers[2]} · PCA ${state.pca}`);
+}
+// Collect serial output, sound and EEPROM saving per message; draw at most once per display frame
+// (and not at all while the tab is hidden).
+function receiveState(state, rate) {
+  lastState = state; pendingRate = rate; soundUpdate(state.buzzer); saveMemory(state);
+  if (state.tx.length) { serialBytes.push(...state.tx); if (serialBytes.length > 16000) serialBytes.splice(0, serialBytes.length - 16000); serialPending = true; }
+  if (!frameRequest) frameRequest = requestAnimationFrame(() => { frameRequest = 0; if (serialPending) { serialPending = false; serialRender(); } render(lastState, pendingRate); });
 }
 worker.onmessage = ({ data }) => {
-  if (data.type === 'state') { running = data.running; render(data.state, data.rate); }
+  if (data.type === 'state') { running = data.running; receiveState(data.state, data.rate); }
   else if (data.type === 'loaded') {
     loaded = true; currentHex = pending?.hex || currentHex; $('filename').textContent = pending?.name || '程序'; $('fileinfo').textContent = `${data.info.count.toLocaleString()} 字节 · ${(Number($('hz').value) / 1e6).toFixed(3)} MHz · 本地运行`;
     $('empty').hidden = true; serialBytes = []; serialRender(); releaseAll(); $('breakpoint').value = ''; $('breakpoint-state').textContent = '未设置断点';
