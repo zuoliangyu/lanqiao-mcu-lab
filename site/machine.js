@@ -135,7 +135,8 @@ export class Machine {
           if (this.inputs.ultrasonicMode === 'board') {
             if (this.burstStart < 0 || now - this.burstLast > 100) { this.burstEdges = 0; this.burstStart = this.txStart; }
             // The 40 kHz transducer is high-Q: an ISR stretching one half-cycle (up to 2 periods) still transmits.
-            if (pulse >= 5 && pulse <= 50) this.burstEdges++; else this.burstEdges = 0;
+            // The 2 us floor admits templates whose "12 us" delay really gives 2.17 us highs; users report they range on real boards.
+            if (pulse >= 2 && pulse <= 50) this.burstEdges++; else this.burstEdges = 0;
             if (this.burstEdges === 8) { this.ping(now); this.burstEdges = 0; }
             this.burstLast = now;
           }

@@ -108,6 +108,10 @@ check('超声波板载40kHz脉冲串：容忍个别被中断拉长的半周期�
   const burst=(widths)=>{const m=program([0x80,0xfe]);const set=(v,us)=>{m.cpu.cycles+=Math.round(us*12);m.cpu.write(0x90,v);};set(0xfe,1000);for(const w of widths){set(0xff,14);set(0xfe,w);}return m.pings;};
   assert.equal(burst(Array(8).fill(12.5)),1);assert.equal(burst([12.5,12.5,12.5,26,12.5,12.5,12.5,12.5]),1);
   assert.equal(burst([12.5]),0);assert.equal(burst([12.5,12.5,12.5,80,12.5,12.5,12.5,12.5]),0);
+  // 大模板 Delay12us 取 i=3 时，实测高 2.17µs、低 2.67µs
+  const narrow=(count,high,mode='board')=>{const m=program([0x80,0xfe]);m.setInput('ultrasonicMode',mode);const set=(v,us)=>{m.cpu.cycles+=Math.round(us*12);m.cpu.write(0x90,v);};set(0xfe,1000);for(let i=0;i<count;i++){set(0xff,2.67);set(0xfe,high);}return m.pings;};
+  assert.equal(narrow(8,2.17),1);assert.equal(narrow(7,2.17),0);assert.equal(narrow(8,1),0);
+  assert.equal(narrow(1,12,'pulse'),1);assert.equal(narrow(8,2.17,'pulse'),0);
 });
 check('EEPROM 复位／断电保留，RTC 仅断电重置',()=>{
   const m=program([0x80,0xfe]);m.i2c.memory[3]=42;m.rtc.reg[2]=0x21;m.reset();assert.equal(m.i2c.memory[3],42);assert.equal(m.rtc.hour(),21);m.reset(true);assert.equal(m.i2c.memory[3],42);assert.equal(m.rtc.hour(),12);

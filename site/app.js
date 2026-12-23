@@ -180,7 +180,12 @@ $('frequency-number').onblur = commitFrequency;
 $('frequency-number').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); commitFrequency(); } };
 $('key-mode').onchange = () => { releaseAll(); input('keyMode', $('key-mode').value); };
 $('write-mode').onchange = () => input('writeMode', $('write-mode').value);
-$('ultrasonic-mode').onchange = () => input('ultrasonicMode', $('ultrasonic-mode').value);
+$('ultrasonic-mode').onchange = () => {
+  input('ultrasonicMode', $('ultrasonic-mode').value);
+  $('ultrasonic-note').textContent = $('ultrasonic-mode').value === 'pulse'
+    ? '适合只拉高一次 P1.0 的程序。用 for 循环连发 8 个脉冲的程序请选“板载 40 kHz 脉冲串”。'
+    : '适合用 for 循环连发 8 个脉冲的程序，对应板载超声波电路。大多数程序选这个。';
+};
 $('temperature-policy').onchange = () => input('temperaturePolicy', $('temperature-policy').value);
 $('echo').onchange = () => input('echo', $('echo').checked);
 $('frequency-enabled').onchange = () => {
