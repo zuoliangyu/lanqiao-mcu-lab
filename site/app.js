@@ -89,18 +89,17 @@ $('sound').onchange = async () => {
 const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
 const text = (id, value) => setText($(id), value);
 const setDisabled = (id, value) => { const el = $(id); if (el.disabled !== value) el.disabled = value; };
-// Numbers with a <small> unit in the markup (sim time, PC, DAC): only the leading text node changes.
+// Numbers with a <small> unit in the markup (sim time, DAC): only the leading text node changes.
 const unitText = (id, value) => { const node = $(id).firstChild; if (node.nodeValue !== value) node.nodeValue = value; };
-const segmentLevels = new Int8Array(64).fill(-1), ledLevels = new Int16Array(8).fill(-1), registerCells = new Map();
+const segmentLevels = new Int8Array(64).fill(-1), ledLevels = new Int16Array(8).fill(-1);
 let diagnosticsShown = null, frameRequest = 0, pendingRate = 0, serialPending = false;
 ledDots.forEach((dot, i) => dot.parentElement.addEventListener('pointerenter', () => {
   dot.parentElement.title = `L${i + 1} 占空比 ${((lastState?.leds[i] || 0) * 100).toFixed(1)}%`;
 }));
 function render(state, rate) {
   text('status', running ? '运行中' : loaded ? '已暂停' : '等待程序'); $('status').classList.toggle('running', running);
-  setDisabled('run', !loaded || running); setDisabled('pause', !running); setDisabled('reset', !loaded); setDisabled('power', !loaded); setDisabled('step', !loaded || running); setDisabled('send', !loaded);
-  unitText('sim-time', state.time.toFixed(3) + ' ');
-  unitText('pc', state.pc.toString(16).padStart(4, '0').toUpperCase()); text('rate', loaded ? rate.toFixed(2) + '×' : '—');
+  setDisabled('run', !loaded || running); setDisabled('pause', !running); setDisabled('reset', !loaded); setDisabled('power', !loaded); setDisabled('send', !loaded);
+  unitText('sim-time', state.time.toFixed(3) + ' '); text('rate', loaded ? rate.toFixed(2) + '×' : '—');
   // Brightness in 1/20 steps: scan jitter between frames no longer forces a repaint of the display.
   state.segments.forEach((v, i) => {
     const level = v > .015 ? Math.max(1, Math.round(Math.sqrt(v) * 20)) : 0; if (segmentLevels[i] === level) return; segmentLevels[i] = level;
@@ -116,20 +115,24 @@ function render(state, rate) {
   text('baud', state.baud ? `${Math.round(state.baud).toLocaleString()} bps` : 'UART1 未配置');
   text('serial-count', `TX ${state.txCount} · RX ${state.rxCount}`);
   state.eeprom.forEach((v, i) => { setText(cells[i], v.toString(16).padStart(2, '0').toUpperCase()); cells[i].classList.toggle('written', v !== 255); });
-  text('pings', state.devices.pings ? `已识别 ${state.devices.pings.toLocaleString()} 次发射` : '等待发射');
-  text('diagnostic-count', String(state.diagnostics.length));
+  // Pulses on P1.0 that never formed a valid trigger: say so instead of leaving the distance at 0 unexplained.
+  const { width, rejected } = state.trigger;
+  text('pings', state.devices.pings ? `已识别 ${state.devices.pings.toLocaleString()} 次发射`
+    : rejected ? `P1.0 有脉冲，但不符合当前发射方式（最近高电平 ${width.toFixed(2)} µs）` : '等待发射');
+  $('pings').classList.toggle('warning', rejected);
   text('diagnostic-summary', loaded ? `I²C ${state.devices.i2c.toLocaleString()} 次 · 中断 ${state.irq.reduce((a, b) => a + b, 0).toLocaleString()} 次` : '就绪');
-  const diagnostics = state.diagnostics.length ? state.diagnostics : ['尚未触发运行诊断。'];
-  if (diagnostics.join('\n') !== diagnosticsShown) {
-    diagnosticsShown = diagnostics.join('\n'); $('diagnostics').replaceChildren();
-    for (const message of diagnostics) { const p = document.createElement('p'); p.textContent = message; $('diagnostics').append(p); }
+  const warnings = state.diagnostics.filter(d => d.level === 'warning').length, notes = state.diagnostics.length - warnings;
+  text('diagnostics-button', '运行诊断' + (warnings ? ` · ${warnings} 条警告` : notes ? ` · ${notes} 条提示` : ''));
+  $('diagnostics-button').classList.toggle('warning', warnings > 0);
+  const key = JSON.stringify(state.diagnostics);
+  if (key !== diagnosticsShown) {
+    diagnosticsShown = key; $('diagnostics').replaceChildren();
+    for (const { level, message } of [...state.diagnostics].sort((a, b) => (b.level === 'warning') - (a.level === 'warning'))) {
+      const p = document.createElement('p'), tag = document.createElement('b'); tag.textContent = level === 'warning' ? '警告' : '提示';
+      p.classList.toggle('warning', level === 'warning'); p.append(tag, message); $('diagnostics').append(p);
+    }
+    if (!state.diagnostics.length) $('diagnostics').textContent = '尚未触发运行诊断。';
   }
-  for (const [name, value] of Object.entries(state.registers)) {
-    let b = registerCells.get(name);
-    if (!b) { const span = document.createElement('span'); b = document.createElement('b'); span.textContent = name; span.append(b); $('registers').append(span); registerCells.set(name, b); }
-    setText(b, value.toString(16).padStart(name === 'DPTR' ? 4 : 2, '0').toUpperCase());
-  }
-  text('timer-info', `T0 ${state.timers[0]} · T1 ${state.timers[1]} · T2 ${state.timers[2]} · PCA ${state.pca}`);
 }
 // Collect serial output, sound and EEPROM saving per message; draw at most once per display frame
 // (and not at all while the tab is hidden).
@@ -141,11 +144,11 @@ function receiveState(state, rate) {
 worker.onmessage = ({ data }) => {
   if (data.type === 'state') { running = data.running; receiveState(data.state, data.rate); }
   else if (data.type === 'loaded') {
-    loaded = true; currentHex = pending?.hex || currentHex; $('filename').textContent = pending?.name || '程序'; $('fileinfo').textContent = `${data.info.count.toLocaleString()} 字节 · ${(Number($('hz').value) / 1e6).toFixed(3)} MHz · 本地运行`;
-    $('empty').hidden = true; serialBytes = []; serialRender(); releaseAll(); $('breakpoint').value = ''; $('breakpoint-state').textContent = '未设置断点';
-    $('display-note').textContent = pending?.demo ? '演示：S4～S7 控制 LED · 键盘 1～4 可操作' : '显示内容来自程序对 P0 / P2 的实际写入';
+    loaded = true; currentHex = pending?.hex || currentHex; $('filename').textContent = $('filename').title = pending?.name || '程序';
+    $('fileinfo').textContent = pending?.demo ? 'S4～S7 控制 LED，键盘 1～4 可操作' : `${data.info.count.toLocaleString()} 字节 · ${Number($('hz').value) / 1e6} MHz`;
+    $('empty').hidden = true; $('loaded-file').hidden = false; serialBytes = []; serialRender(); releaseAll();
     if (pending?.autostart) post('run'); pending = null;
-  } else if (data.type === 'error' || data.type === 'notice') { alertMessage(data.message); pending = null; }
+  } else if (data.type === 'error') { alertMessage(data.message); pending = null; }
 };
 worker.onerror = e => { running = false; soundUpdate(false); $('status').textContent = '运行错误'; alertMessage(e.message || '无法加载执行线程，请使用本地服务或 GitHub Pages 打开。'); };
 function load(hex, name, demo = false, autostart = false) { pending = { hex, name, demo, autostart }; post('load', { hex, hz: Number($('hz').value) }); }
@@ -153,8 +156,8 @@ async function openFile(file) { if (!file) return; if (file.size > 1024 * 1024) 
 $('choose').onclick = () => $('file').click(); $('file').onchange = () => { openFile($('file').files[0]); $('file').value = ''; };
 for (const id of ['demo', 'demo-again']) $(id).onclick = () => load(demoHex(), '基础显示与按键演示.hex', true, true);
 $('run').onclick = () => post('run'); $('pause').onclick = () => post('pause');
-for (const id of ['reset', 'power']) $(id).onclick = () => { releaseAll(); serialBytes = []; serialRender(); post('reset', { power: id === 'power' }); $('breakpoint-state').textContent = '未设置断点'; };
-$('step').onclick = () => post('step'); $('speed').onchange = () => post('speed', { value: Number($('speed').value) });
+for (const id of ['reset', 'power']) $(id).onclick = () => { releaseAll(); serialBytes = []; serialRender(); post('reset', { power: id === 'power' }); };
+$('speed').onchange = () => post('speed', { value: Number($('speed').value) });
 $('hz').onchange = () => { if (currentHex) { load(currentHex, $('filename').textContent); alertMessage('主频已修改，程序已重新载入，请点击运行。'); } };
 const input = (name, value) => post('input', { name, value });
 for (const [id, name, format] of [['temperature', 'temperature', v => v.toFixed(1) + ' °C'], ['distance', 'distance', v => v + ' cm']]) {
@@ -183,16 +186,16 @@ $('write-mode').onchange = () => input('writeMode', $('write-mode').value);
 $('ultrasonic-mode').onchange = () => {
   input('ultrasonicMode', $('ultrasonic-mode').value);
   $('ultrasonic-note').textContent = $('ultrasonic-mode').value === 'pulse'
-    ? '适合只拉高一次 P1.0 的程序。用 for 循环连发 8 个脉冲的程序请选“板载 40 kHz 脉冲串”。'
-    : '适合用 for 循环连发 8 个脉冲的程序，对应板载超声波电路。大多数程序选这个。';
+    ? '适合只拉高一次 P1.0 的程序'
+    : '适合用 for 循环连发 8 个脉冲的程序';
 };
 $('temperature-policy').onchange = () => input('temperaturePolicy', $('temperature-policy').value);
 $('echo').onchange = () => input('echo', $('echo').checked);
 $('frequency-enabled').onchange = () => {
   input('frequencyEnabled', $('frequency-enabled').checked); keysUpdate();
   $('frequency-note').textContent = $('frequency-enabled').checked
-    ? 'P3.4 已接入频率输入，S16～S19 已断开'
-    : 'P3.4 用于矩阵键盘第四列；接入频率时自动断开 S16～S19';
+    ? '已占用 P3.4，按键 S16～S19 已断开'
+    : '接入后占用 P3.4，按键 S16～S19 会断开';
 };
 $('serial-form').onsubmit = e => {
   e.preventDefault(); if (!loaded) return; const text = $('serial-input').value; let bytes;
@@ -203,8 +206,6 @@ $('serial-form').onsubmit = e => {
 $('serial-hex').onchange = serialRender; $('clear-serial').onclick = () => { serialBytes = []; serialRender(); };
 $('erase-eeprom').onclick = () => { if (confirm('清空本浏览器保存的 256 字节 EEPROM？此操作不可撤销。')) post('eeprom', { bytes: Array(256).fill(255) }); };
 $('set-rtc').onclick = () => post('rtc', { value: new Date().toISOString() });
-$('set-breakpoint').onclick = () => { const value = $('breakpoint').value.trim(); if (!/^[0-9a-f]{1,4}$/i.test(value) || parseInt(value, 16) >= 0xf000) { alertMessage('请输入 0000～EFFF 之间的十六进制地址。'); return; } post('breakpoint', { address: parseInt(value, 16) }); $('breakpoint-state').textContent = '断点：' + value.toUpperCase().padStart(4, '0') + 'H；到达后暂停'; };
-$('clear-breakpoint').onclick = () => { post('breakpoint', { address: null }); $('breakpoint-state').textContent = '未设置断点'; };
 $('help').onclick = () => $('help-dialog').showModal(); $('about-button').onclick = () => $('about-dialog').showModal(); $('diagnostics-button').onclick = () => $('diagnostics-dialog').showModal();
 document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('dialog').close(); });
 // 点击弹窗外的遮罩关闭

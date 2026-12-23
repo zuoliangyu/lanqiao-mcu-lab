@@ -112,6 +112,13 @@ check('超声波板载40kHz脉冲串：容忍个别被中断拉长的半周期�
   const narrow=(count,high,mode='board')=>{const m=program([0x80,0xfe]);m.setInput('ultrasonicMode',mode);const set=(v,us)=>{m.cpu.cycles+=Math.round(us*12);m.cpu.write(0x90,v);};set(0xfe,1000);for(let i=0;i<count;i++){set(0xff,2.67);set(0xfe,high);}return m.pings;};
   assert.equal(narrow(8,2.17),1);assert.equal(narrow(7,2.17),0);assert.equal(narrow(8,1),0);
   assert.equal(narrow(1,12,'pulse'),1);assert.equal(narrow(8,2.17,'pulse'),0);
+  // 页面提示用的脉冲信息：未识别时给出脉宽，切换发射方式后重新计数；诊断区分警告与提示
+  const m=program([0x80,0xfe]);const set=(v,us)=>{m.cpu.cycles+=Math.round(us*12);m.cpu.write(0x90,v);};
+  set(0xfe,1000);assert.equal(m.snapshot().trigger.pulses,0);for(let i=0;i<8;i++){set(0xff,2);set(0xfe,1);}assert.equal(m.snapshot().trigger.rejected,false);run(m,2000);
+  let t=m.snapshot();assert.equal(t.devices.pings,0);assert.equal(t.trigger.pulses,8);assert.equal(t.trigger.width,1);assert.equal(t.trigger.rejected,true);
+  set(0xff,2);set(0xfe,1);assert.equal(m.snapshot().trigger.rejected,true);
+  m.setInput('ultrasonicMode','pulse');t=m.snapshot();assert.equal(t.trigger.pulses,0);assert.equal(t.trigger.rejected,false);
+  m.note('提示');m.warn('警告');m.warn('警告');assert.deepEqual(m.snapshot().diagnostics,[{level:'note',message:'提示'},{level:'warning',message:'警告'}]);
 });
 check('EEPROM 复位／断电保留，RTC 仅断电重置',()=>{
   const m=program([0x80,0xfe]);m.i2c.memory[3]=42;m.rtc.reg[2]=0x21;m.reset();assert.equal(m.i2c.memory[3],42);assert.equal(m.rtc.hour(),21);m.reset(true);assert.equal(m.i2c.memory[3],42);assert.equal(m.rtc.hour(),12);

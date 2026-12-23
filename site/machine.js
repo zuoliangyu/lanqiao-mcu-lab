@@ -29,10 +29,13 @@ export class Machine {
     this.displayLast = 0; this.frameLast = 0; this.lastSegments = Array(64).fill(0); this.lastLeds = Array(8).fill(0);
     this.latchWrites = [0, 0, 0, 0]; this.tx = []; this.txByte = null; this.txDue = Infinity; this.rxQueue = []; this.rxDue = Infinity; this.rx = 0; this.txCount = 0; this.rxCount = 0;
     this.diagnostics = []; this.warned = new Set(); this.echoAt = Infinity; this.echoUntil = -1; this.lastTx = 1; this.txStart = 0; this.burstStart = -1; this.burstEdges = 0; this.pings = 0;
-    this.inputs.keys = []; this.lastP3 = 255; this.breakpoints = new Set(); this.inputQueue = []; this.slices = [];
+    this.txRose = false; this.txPulses = 0; this.txWidth = 0; this.txLast = 0; this.txRejected = false;
+    this.inputs.keys = []; this.lastP3 = 255; this.inputQueue = []; this.slices = [];
   }
   load(text) { const info = parseHex(text); this.reset(true); this.cpu.code.set(info.code); this.codeInfo = { count: info.count, max: info.max }; return this.codeInfo; }
-  warn(message) { if (!this.warned.has(message)) { this.warned.add(message); this.diagnostics.push(message); } }
+  // 'warning': results may be wrong. 'note': known compatibility behaviour that ordinary templates trigger.
+  warn(message, level = 'warning') { if (!this.warned.has(message)) { this.warned.add(message); this.diagnostics.push({ level, message }); } }
+  note(message) { this.warn(message, 'note'); }
   setInput(name, value) {
     if (name === 'keys') this.inputs.keys = value.filter(x => Number.isInteger(x) && x >= 4 && x <= 19 && (!this.inputs.frequencyEnabled || x < 16));
     else if (name === 'frequencyEnabled') {
@@ -43,6 +46,8 @@ export class Machine {
     else if (name === 'temperature') { this.temp.tick(this.now); this.inputs.temperature = Math.max(-55, Math.min(125, Number(value) || 0)); }
     else if (name === 'frequency') this.inputs.frequency = Math.max(100, Math.min(38000, Number(value) || 100));
     else if (name === 'distance') this.inputs.distance = Math.max(2, Math.min(1000, Number(value) || 2));
+    // Counts restart with the mode, so the page reports whether the newly selected mode recognises the program.
+    else if (name === 'ultrasonicMode') { if (value !== this.inputs.ultrasonicMode) { this.inputs.ultrasonicMode = value; this.pings = 0; this.txPulses = 0; this.txRejected = false; } }
     else if (Object.hasOwn(this.inputs, name)) this.inputs[name] = value;
   }
   // Inputs applied at an exact simulated time (us), between instructions.
@@ -128,9 +133,10 @@ export class Machine {
       this.temp.update(this.pinDrive(1, 4), now);
       const tx = this.pinDrive(1, 0);
       if (tx !== this.lastTx) {
-        if (tx) this.txStart = now;
+        if (tx) { this.txStart = now; this.txRose = true; }
         else {
           const pulse = now - this.txStart;
+          if (this.txRose) { this.txPulses++; this.txWidth = pulse; this.txLast = now; } // shown in the page only
           if (this.inputs.ultrasonicMode === 'pulse' && pulse >= 8 && pulse <= 100) this.ping(now);
           if (this.inputs.ultrasonicMode === 'board') {
             if (this.burstStart < 0 || now - this.burstLast > 100) { this.burstEdges = 0; this.burstStart = this.txStart; }
@@ -275,7 +281,6 @@ export class Machine {
     const target = this.cpu.cycles + us * this.hz / 1e6; let done = 0;
     while (this.cpu.cycles < target && done++ < maxInstructions) {
       if (this.inputQueue.length && this.inputQueue[0].at <= this.now) this.flushInputs(this.now);
-      if (this.breakpoints.size && this.breakpoints.has(this.cpu.pc)) return 'breakpoint';
       if (this.cpu.pc >= 0xf000) throw new Error(`PC 超出 60 KB 程序空间：${this.cpu.pc.toString(16)}`);
       this.cpu.step();
     }
@@ -290,15 +295,17 @@ export class Machine {
     }
     this.i2c.commit(this.now); this.temp.tick(this.now);
     const s = this.cpu.sfr;
+    // Latched once a burst has ended (1 ms quiet) without a trigger, so the page message does not flicker between bursts.
+    if (this.pings) this.txRejected = false; else if (this.txPulses >= 2 && this.now - this.txLast > 1000) this.txRejected = true;
     return {
-      time: this.now / 1e6, pc: this.cpu.pc, instructions: this.cpu.instructions, registers: { A: this.cpu.a, B: s[0xf0], PSW: s[0xd0], SP: s[0x81], DPTR: this.cpu.dptr, ...Object.fromEntries(PORTS.map((a, p) => ['P' + p, s[a]])) },
+      time: this.now / 1e6, instructions: this.cpu.instructions,
       segments: this.lastSegments, leds: this.lastLeds, latch: [...this.latch], latchWrites: [...this.latchWrites],
       buzzer: !!(this.latch[1] & 64), relay: !!(this.latch[1] & 16), rtc: this.rtc.display(this.now), rtcHalted: !!(this.rtc.reg[0] & 128),
       temperature: ((this.temp.scratch[0] | this.temp.scratch[1] << 8) << 16 >> 16) / 16, converting: !!this.temp.busyUntil,
       eeprom: [...this.i2c.memory], eepromVersion: this.i2c.version, dac: this.i2c.control & 64 ? this.i2c.dac * 5 / 256 : 0,
       baud: this.baud(), tx: this.tx.splice(0), txCount: this.txCount, rxCount: this.rxCount, irq: [...this.irqCounts],
       devices: { i2c: this.i2c.transactions, rtcReads: this.rtc.reads, tempReads: this.temp.reads, conversions: this.temp.conversions, eepromWrites: this.i2c.writes, pings: this.pings },
-      timers: [s[0x8a] | s[0x8c] << 8, s[0x8b] | s[0x8d] << 8, s[0xd7] | s[0xd6] << 8], pca: s[0xe9] | s[0xf9] << 8,
+      trigger: { rejected: this.txRejected, pulses: this.txPulses, width: this.txWidth },
       diagnostics: [...this.diagnostics],
     };
   }

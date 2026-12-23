@@ -8,7 +8,7 @@ function publish() {
   if (wall - lastWall >= 300) { rate = (sim - lastSim) / 1000 / (wall - lastWall); lastWall = wall; lastSim = sim; }
   postMessage({ type: 'state', state: machine.snapshot(), running, rate }); frame = wall;
 }
-// Paused or stepping: pending key events take effect now so a later direct input cannot be overtaken.
+// Paused: pending key events take effect now so a later direct input cannot be overtaken.
 function halt() { running = false; generation++; machine.flushInputs(); if (timer !== null) clearTimeout(timer); timer = null; }
 function loop(token) {
   if (!running || token !== generation) return;
@@ -16,7 +16,7 @@ function loop(token) {
   try {
     const target = machine.now + 16000 * speed, wallStart = clock(), simStart = machine.now;
     do {
-      if (machine.runUs(Math.min(1000, target - machine.now), 10000) === 'breakpoint') { halt(); postMessage({ type: 'notice', message: '已到达地址断点。' }); break; }
+      machine.runUs(Math.min(1000, target - machine.now), 10000);
     } while (machine.now < target && performance.now() - start < 24 && running);
     machine.markSlice(wallStart, simStart, clock());
     if (performance.now() - frame > 32 || !running) publish();
@@ -35,7 +35,6 @@ onmessage = ({ data }) => {
       case 'run': if (!machine.codeInfo || running) break; running = true; generation++; lastWall = performance.now(); lastSim = machine.now; loop(generation); break;
       case 'pause': halt(); publish(); break;
       case 'reset': halt(); machine.reset(data.power); lastWall = performance.now(); lastSim = 0; rate = 0; publish(); break;
-      case 'step': halt(); if (machine.codeInfo) machine.cpu.step(); publish(); break;
       case 'input':
         if (data.name === 'keys' && running && Number.isFinite(data.wall)) machine.queueKeys(data.value, data.wall, 16000 * speed);
         else machine.setInput(data.name, data.value);
@@ -44,7 +43,6 @@ onmessage = ({ data }) => {
       case 'serial': machine.serialInput(data.bytes); break;
       case 'eeprom': if (data.bytes?.length === 256) { machine.i2c.memory.set(data.bytes); machine.i2c.version++; machine.i2c.pending = []; machine.i2c.busyUntil = 0; } publish(); break;
       case 'rtc': machine.rtc.setTime(data.value, machine.now); publish(); break;
-      case 'breakpoint': machine.breakpoints = new Set(data.address === null ? [] : [data.address]); break;
       case 'memory': postMessage({ type: 'memory', iram: [...machine.cpu.ram], xram: [...machine.cpu.xram.slice(0, 256)] }); break;
     }
   } catch (error) { postMessage({ type: 'error', message: error.message }); }

@@ -59,7 +59,7 @@ export class I2CBus {
         else if (this.phase === 'send') this.bits++;
         else if (this.phase === 'master-ack') {
           this.continueRead = !sda; this.phase = 'master-ack-end';
-          if (sda && this.device === 'pcf' && this.readCount === 1) this.board.warn('PCF8591 读事务仅取首字节，得到的是上一转换结果；切换通道后通常应丢弃首字节再读。');
+          if (sda && this.device === 'pcf' && this.readCount === 1) this.board.note('PCF8591 读事务仅取首字节，得到的是上一转换结果；切换通道后通常应丢弃首字节再读。');
         }
       } else {
         if (this.phase === 'ack-setup') { this.drive = this.ack ? 0 : 1; this.phase = 'ack'; }
@@ -169,8 +169,8 @@ export class DS18B20 {
       if (v === 0x44) {
         this.tick(now);
         if (this.busyUntil) {
-          this.board.warn(this.board.inputs.temperaturePolicy === 'hold' ? '温度使用兼容策略：转换忙时忽略重复的 44H 命令。该重触发行为未经实物核对。' : 'DS18B20 尚未转换完成又收到 44H；本模型重新计时。若读数持续为 85°C，请检查转换间隔，或选择忙时保持的兼容策略。');
-          if (this.board.inputs.temperaturePolicy === 'hold') { this.phase = 'poll'; return; }
+          if (this.board.inputs.temperaturePolicy === 'hold') { this.board.note('温度使用兼容策略：转换忙时忽略重复的 44H 命令。该重触发行为未经实物核对。'); this.phase = 'poll'; return; }
+          this.board.warn('DS18B20 尚未转换完成又收到 44H；本模型重新计时。若读数持续为 85°C，请检查转换间隔，或选择忙时保持的兼容策略。');
         }
         this.busyUntil = now + 93750 * 2 ** ((this.scratch[4] >> 5) & 3); this.phase = 'poll';
       } else if (v === 0xbe) {
